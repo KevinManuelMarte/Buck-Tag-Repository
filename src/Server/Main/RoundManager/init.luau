@@ -1,19 +1,26 @@
+--Connected Discord-Github / Roblox username is WoloPoint and Discord one is kevin__developer
+--Discord username: kevin__developer
+
+--ROUND MANAGER CODE
+
+
 ----------------------SERVICES
+-- retrieve services once and reuse their references instead of repeatedly looking them up.
 const Players = game:GetService("Players")
 const ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-const ServerScriptService = game:GetService("ServerScriptService")
+const RunService = game:GetService("RunService")
 
 
 -----------------------EVENTS
-local UpdateRoundUI_Event: RemoteEvent = ReplicatedStorage.Shared.Events.UpdateRoundUI_Event
+-- these references are resolved up front so missing event objects fail during initialization, not mid-round.
+const UpdateRoundUI_Event: RemoteEvent = ReplicatedStorage.Shared.Events.UpdateRoundUI_Event
 const SpectatorXRays_Event: RemoteEvent = ReplicatedStorage.Shared.Events.SpectatorUserXRays
-const GiveCoinsToPlayer_Event: BindableEvent = ServerScriptService.GiveCoinsToPlayer
 
 const PutPlayerMarkers = ReplicatedStorage.Shared.Events.Misc.PutPlayerMarkers
 const ServerMessage = ReplicatedStorage.Shared.Events.Misc.ServerMessage
 
 ---------------------MODULES
+-- managers keep map loading, rewards, bombs, bots, and gamemode rules separate from round-state control.
 const Enumerations = require("@game/ReplicatedStorage/Shared/ModuleScripts/Misc/Enumerations")
 const MiscUtility = require("@game/ReplicatedStorage/Shared/ModuleScripts/Misc/MiscUtility")
 const LeaderboardManager = require("./LeaderboardManager")
@@ -28,39 +35,41 @@ const MapLoader = require("./MapLoader")
 
 const MatchData = require("../MatchData")
 
----------------------EVENTS
+---------------------events
+-- remote events below are the client-facing part of the round lifecycle.
 const GameOver_Event: RemoteEvent = ReplicatedStorage.Shared.Events.GameOver
 const TeleportPlayer: RemoteEvent = ReplicatedStorage.Shared.Events.TeleportPlayer
 
----------------------VARIABLES
+---------------------variables
 const RoundStarted: BoolValue = workspace.Game.RoundStarted
 
---Round settings
+--round settings
+-- seconds are used throughout the manager so countdown values can be sent directly to the ui.
 const Max_RoundTime_Seconds: number = 2 * 60 --2 minutes
 local Intermission_RoundTime_Seconds: number = 10 --For waiting for the round to start at intermission stage
 local RoundTime_Seconds: number = Intermission_RoundTime_Seconds --start at 30 seconds
 local RoundState: number = Enumerations.RoundStatus.Intermission
 
+-- studio's shorter test interval speeds up iteration without changing live-server timing.
 if (RunService:IsStudio()) then 
     Intermission_RoundTime_Seconds = 10
 end 
 
---Lobby data
+--lobby data
 const LobbySpawn = workspace.Lobby.SpawnLocation
 
---Round data
+--round data
 local _PlayersInRound: {Player} = {}
 
---Current map data
+--current map data
 const CurrentMap_Spawns = workspace.Game.CurrentMap.Spawns
-const MapCenter = workspace.Game.CurrentMap.Center
 
-const StartingTime = tick()
+local StartingTime = tick()
 local RoundStartedTime = nil
 local RoundsDone = 0
 
-local Winner: Player?
 
+-- use matching keys across the configuration tables below; each mode must have an entry in every table.
 const AvailableGamemodes = {
     "NORMAL",
     "MEGA BOMB",
@@ -73,6 +82,7 @@ const AvailableGamemodes = {
 
 
 
+-- colors are presentation data only; the server sends the selected mode name and color to the ui.
 const GamemodeColors = {
     ["NORMAL"] = Color3.fromRGB(255, 255, 255),
     ["LAST ONE WINS"] = Color3.fromRGB(255, 31, 31),
@@ -82,6 +92,7 @@ const GamemodeColors = {
     ["PROP HUNT"] = Color3.new(0.235294, 1, 0.062745)
 }
 
+-- explosion delay is separate from total round duration because modes can change bomb pacing.
 const GamemodeBombExplosionTimes = {
     ["NORMAL"] = Max_RoundTime_Seconds - 6,
     ["LAST ONE WINS"] = 22,
@@ -91,6 +102,7 @@ const GamemodeBombExplosionTimes = {
     ["PROP HUNT"] = 30,
 }
 
+-- each mode owns its duration so the main state machine does not need mode-specific timer branches.
 const GamemodeRoundsTime = {
     ["NORMAL"] = Max_RoundTime_Seconds,
     ["LAST ONE WINS"] = 3 * 60 + 30,
@@ -100,6 +112,7 @@ const GamemodeRoundsTime = {
      ["PROP HUNT"] = 3 * 60 + 30
 }
 
+-- map type controls which map pool the loader searches, keeping incompatible map mechanics out of a mode.
 const GamemodesMapsType = {
     ["NORMAL"] = "NormalMaps",
     ["LAST ONE WINS"] = "NormalMaps",
@@ -109,6 +122,7 @@ const GamemodesMapsType = {
     ["PROP HUNT"] = "PropHunt" 
 }
 
+-- disabling random events prevents extra mechanics from interfering with modes that already modify the arena.
 const GamemodesEventsEnabled = {
     ["NORMAL"] = true,
     ["LAST ONE WINS"] = true,
@@ -117,52 +131,44 @@ const GamemodesEventsEnabled = {
     ["PAINT THE FLOOR"] = false,
     ["PROP HUNT"] = true,
 }
---------------------------FUNCTIONS
-
-const function GetPlayersWithCharacters () : {Player}
-    const PlrsWithCharacters: {Player} = table.create(20)
-
-    for i, player in Players:GetPlayers() do 
-        if (not player.Character) then continue end
-        table.insert(PlrsWithCharacters, player)
-    end 
-
-    return PlrsWithCharacters
-    
-end 
-
+--------------------------functions
+-- Chooses random players from an array, making sure each entry in the returned array is unique
 const function SelectPlayersRandomly (AvailablePlayers: {Player}, Quantity: number) : {Player}?
     local AvailablePlayers_Cloned = table.clone(AvailablePlayers) --So we dont delete data that can be used later
     if (Quantity >= #AvailablePlayers) then
         return warn(`There are not enough players to select`)
     end
 
-    const SelectedPlayers: {Player} = {}
+    local SelectedPlayers: {Player} = {}
 
     for i = 1, Quantity, 1 do 
-        const RandomIndex: number = math.random(1, #AvailablePlayers_Cloned)
-        const SelectedPlayer: Player = AvailablePlayers_Cloned[RandomIndex] 
+        -- choose from the shrinking copy so every remaining player has an equal chance.
+        local RandomIndex: number = math.random(1, #AvailablePlayers_Cloned)
+        local SelectedPlayer: Player = AvailablePlayers_Cloned[RandomIndex] 
 
         table.insert(SelectedPlayers, SelectedPlayer)
+        -- removing the chosen entry guarantees the next iteration cannot pick the same player.
         table.remove(AvailablePlayers_Cloned, RandomIndex)
     end
 
     return SelectedPlayers
 end
 
+-- cleanup is defensive: characters may disappear between the player list lookup and humanoid lookup.
 const function KillAllPlayers()
     for i, player in Players:GetPlayers() do 
         if (not player.Character) then continue end
         
-        const humanoid = player.Character:FindFirstChildWhichIsA("Humanoid")
+        local humanoid = player.Character:FindFirstChildWhichIsA("Humanoid")
 
         if (humanoid) then humanoid.Health = 0 end
     end 
 end 
 
+-- the empty-spawn fallback prevents an indexing error, but map configuration should still provide at least one spawn.
 const function GetRandomSpawnFromCurrentMap (): Part
-    const CurrentSpawns = CurrentMap_Spawns:GetChildren()
-    const SelectedSpawn: Part? = CurrentSpawns[math.random(1, #CurrentSpawns)]
+    local CurrentSpawns = CurrentMap_Spawns:GetChildren()
+    local SelectedSpawn: Part? = CurrentSpawns[math.random(1, #CurrentSpawns)]
 
     if (not SelectedSpawn) then 
         warn("No spawn was found!")
@@ -172,6 +178,7 @@ const function GetRandomSpawnFromCurrentMap (): Part
     return SelectedSpawn
 end
 
+-- teleport through the client event because the client-side teleport handler owns the movement transition.
 const function TeleportAllPlayersToSpawn() 
     for i, player in Players:GetPlayers() do 
         if (not player.Character) then continue end 
@@ -179,6 +186,7 @@ const function TeleportAllPlayersToSpawn()
             HeadBombsManager:DeleteBomb(player)
         end 
 
+        -- reset this replicated flag before sending the player out of the match.
         player:SetAttribute("Playing", false)
 
         TeleportPlayer:FireClient(player, LobbySpawn.Position + Vector3.new(math.random(0, 12), 8, math.random(0, 12)))
@@ -187,23 +195,25 @@ const function TeleportAllPlayersToSpawn()
     end
 end
 
---Checks for absent players in lobby that are supposed to be playing in the round 
+-- this is a recovery check, not an elimination check; falling below the map should not automatically remove a participant.
+--checks for absent players in lobby that are supposed to be playing in the round
 const function CheckForAbsentPlayers() 
     for i, player in _PlayersInRound do 
-        const Character = player.Character
+        local Character = player.Character
         if (not Character) then continue end 
 
-        const PlayerPos: Vector3 = Character:GetPivot().Position
+        local PlayerPos: Vector3 = Character:GetPivot().Position
         if (PlayerPos.Y > -10) then 
-            const Spawn = GetRandomSpawnFromCurrentMap()
+            local Spawn = GetRandomSpawnFromCurrentMap()
             TeleportPlayer:FireClient(player, Spawn.Position)
 
         end 
     end 
 end 
 
+-- the win type selects the reward amount, while the winners array determines who receives it.
 const function DeclareWinners(Winners: {Player}, WinType: "BombUsers" | "Runners" | "LastOne" | "PAINT THE FLOOR" | "None")
-    const CoinsRewards = {
+    local CoinsRewards = {
         ["Runners"] = 20,
         ["BombUsers"] = 5,
         ["LastOne"] = 40,
@@ -212,14 +222,17 @@ const function DeclareWinners(Winners: {Player}, WinType: "BombUsers" | "Runners
         ["None"] = 5,
     }
 
-    const WinnersIDs: {number} = {}
-    const WinReward: number = CoinsRewards[WinType]
+    -- remote payloads should contain serializable identifiers rather than player instances.
+    local WinnersIDs: {number} = {}
+    local WinReward: number = CoinsRewards[WinType]
     for i, Winner in Winners do 
         table.insert(WinnersIDs, Winner.UserId)
+        -- reward persistence can yield, so it runs independently from the winner announcement.
         task.spawn(function()
             if (not Winner) then return end 
-            const Profile = PlayerDataManager:GetProfile(Winner)
+            local Profile = PlayerDataManager:GetProfile(Winner)
 
+            -- profiles may not be ready or may have failed to load; avoid writing through a missing profile.
             if (Profile) then 
                 Profile.Data.Wins += 1
                 Profile.Data.Coins += WinReward
@@ -238,8 +251,9 @@ const function DeclareWinners(Winners: {Player}, WinType: "BombUsers" | "Runners
 
 end 
 
+-- wait for the humanoid briefly because character parts may replicate in after the character model appears.
 const function GetAlivePlayers(): {Player}
-    local AlivePlayers = {}
+    const AlivePlayers = {}
 
     for i, player in _PlayersInRound do 
         if (not player.Character) then continue end 
@@ -254,6 +268,7 @@ const function GetAlivePlayers(): {Player}
     return AlivePlayers
 end 
 
+-- bots use the same bomb pressure as players so a low-population round can still reach an ending condition.
 const function GiveBombsToBots()
     const AliveBots  = BotsManager:GetAll()
     local BotsWithBombsAmount: number = math.ceil(#AliveBots / 2)
@@ -267,6 +282,7 @@ const function GiveBombsToBots()
 
     end 
 end 
+-- return true only after declaring the result; the caller uses that value to enter the ending state.
 const function CheckRoundFinish (): boolean
     if (RoundTime_Seconds <= 0) then 
         
@@ -281,10 +297,11 @@ const function CheckRoundFinish (): boolean
          end
     end 
 
-    const AliveBots = BotsManager:GetAll()
-    const BombBots = {}
-    const BombUsers = {}
-    const Runners = {}
+-- bots are counted separately because their manager objects expose state differently from player instances.
+    local AliveBots = BotsManager:GetAll()
+    local BombBots = {}
+    local BombUsers = {}
+    local Runners = {}
     local Winners = {}
     local BotsHaveBombs = false
 
@@ -303,6 +320,7 @@ const function CheckRoundFinish (): boolean
         end 
     end 
 
+-- normal mode has team-style outcomes, while other modes use survival or score-based outcomes below.
     if (MatchData.Gamemode == "NORMAL") then 
         if (RoundTime_Seconds <= 0) then 
             DeclareWinners(_PlayersInRound, "Runners")
@@ -322,13 +340,14 @@ const function CheckRoundFinish (): boolean
             return true
         
         end 
+-- paint mode is score-based, so the highest score matters more than which side currently has a bomb.
     elseif (MatchData.Gamemode == "PAINT THE FLOOR") then
         if (((#_PlayersInRound <= 1 and #AliveBots < 1) or (#_PlayersInRound < 1 and #AliveBots > 0)) or RoundTime_Seconds <= 0) then 
             local PlayerWithMostPoints 
             local MaxPoints 
 
             for i, player in Players:GetPlayers() do 
-                const Points: number? = player:GetAttribute("PaintFloorPoints")
+                local Points: number? = player:GetAttribute("PaintFloorPoints")
                 if (not Points) then continue end 
 
                 if (not MaxPoints or MaxPoints < Points) then 
@@ -343,15 +362,18 @@ const function CheckRoundFinish (): boolean
         end 
 
     else
+-- remaining modes use a last-survivor condition, with the timer acting as a hard upper bound.
         if (((#_PlayersInRound <= 1 and #AliveBots < 1) or (#_PlayersInRound < 1 and #AliveBots > 0)) or RoundTime_Seconds <= 0 ) then 
-            const Text = MatchData.Gamemode == "FALLING BLOCKS" and "FALLING BLOCKS" or "LastOne"
+            local Text = MatchData.Gamemode == "FALLING BLOCKS" and "FALLING BLOCKS" or "LastOne"
             DeclareWinners(_PlayersInRound, Text)
             return true 
         end 
     end 
 
+-- when no bomb holder exists, assign bombs again so the core tag mechanic cannot stall.
     if (not BombUsersLeft and #_PlayersInRound > 1 and #GetAlivePlayers() > 1) then 
         task.wait(1)
+        -- assigning a fraction of the participants spreads bomb pressure across the remaining runners.
         const SelectedUsers = SelectPlayersRandomly(_PlayersInRound, math.ceil(#_PlayersInRound / 4))
 
         if (not SelectedUsers) then return false end --If this happens, players in the round died somehow before this code was executed
@@ -366,6 +388,7 @@ const function CheckRoundFinish (): boolean
             HeadBombsManager:SetBomb(player.Character)
         end
 
+                -- reveal markers only once the round is active, not during map preparation.
         PutPlayerMarkers:FireAllClients(true)
     elseif (not BombUsersLeft and #_PlayersInRound == 1 and #AliveBots >= 1 and not BotsHaveBombs) then 
         GiveBombsToBots()
@@ -374,16 +397,12 @@ const function CheckRoundFinish (): boolean
     return false
 end
 
-const function StartCheckingRoundStatus ()
+-- the state machine is sequential: each branch performs one phase's work before the next loop iteration.
+local function StartCheckingRoundStatus ()
     while task.wait(1) do
-        const PlayersWithCharacter: {Player} = GetPlayersWithCharacters()
 
         if (RoundState == Enumerations.RoundStatus.Intermission) then
---[[             if (#PlayersWithCharacter < 2 and RunService:IsServer()) then 
-                UpdateRoundUI_Event:FireAllClients("Need at least 1 more player!", RoundTime_Seconds)
-                RoundTime_Seconds = Intermission_RoundTime_Seconds
-                continue 
-            end ]]
+
 
             RoundTime_Seconds -= 1
             UpdateRoundUI_Event:FireAllClients("Intermission", RoundTime_Seconds)
@@ -397,6 +416,7 @@ const function StartCheckingRoundStatus ()
             RoundStartedTime = tick()
             RoundState = Enumerations.RoundStatus.Preparation
 
+            -- the list is refreshed at match start so all current players are considered participants.
             _PlayersInRound = Players:GetPlayers()
             MapLoader:LoadRandomMap(GamemodesMapsType[MatchData.Gamemode])
             
@@ -413,7 +433,7 @@ const function StartCheckingRoundStatus ()
                 
                 if (not player.Character) then continue end
                 MiscUtility:ChangePlrSpeedAndJmp(player, MatchData.RoundWalkSpeed, MatchData.RoundJumpPower)
-                const Spawn = GetRandomSpawnFromCurrentMap()
+                local Spawn = GetRandomSpawnFromCurrentMap()
                 TeleportPlayer:FireClient(player, Spawn.Position)
             end
 
@@ -421,13 +441,17 @@ const function StartCheckingRoundStatus ()
             
             
 
+        -- preparation is intentionally separate from progression so clients can load in before damage and bombs begin.
         elseif (RoundState == Enumerations.RoundStatus.Preparation) then 
             RoundTime_Seconds -= 1
             UpdateRoundUI_Event:FireAllClients("PREPARE FOR BATTLE", RoundTime_Seconds)
             CheckForAbsentPlayers()
             if (RoundTime_Seconds > 0) then continue end 
+            -- this replicated value lets other systems distinguish preparation from active gameplay.
+            -- other server systems can now safely enable gameplay-only behavior.
             RoundStarted.Value = true
 
+            -- changing the state gates the next loop iteration into active-match processing.
             RoundState = Enumerations.RoundStatus.Progressing
             RoundTime_Seconds = GamemodeRoundsTime[MatchData.Gamemode]
             MatchData.BombWaitExplosionTime = GamemodeBombExplosionTimes[MatchData.Gamemode]
@@ -435,6 +459,7 @@ const function StartCheckingRoundStatus ()
 
             GiveBombsToBots()
             
+            -- scale the initial bomb group with server population to avoid overwhelming small matches.
             const QuantityBombPlayers = math.ceil(#_PlayersInRound / 10)
             const SelectedBombPlayers: {Player} = SelectPlayersRandomly(_PlayersInRound, QuantityBombPlayers) or {}
 
@@ -447,7 +472,6 @@ const function StartCheckingRoundStatus ()
                 continue
             end
 
-
             const CurrentRoundStartedTime: number = RoundStartedTime
 
             for i, player in _PlayersInRound do 
@@ -458,13 +482,20 @@ const function StartCheckingRoundStatus ()
                     HeadBombsManager:SetBomb(player.Character) 
                 end
 
+                -- character removal usually means death or reset; remove the player from this round only if this is still the same match.
                 player.CharacterRemoving:Once(function()
-                    --This check is done to prevent the situation where a player would die before the next round started,
+                    --this check is done to prevent the situation where a player would die before the next round started,
                     --removing them from the players in round table and therefore not counting them as players
 
+                    -- callbacks from an older character must not remove a player from a newer round.
                     if (RoundStartedTime ~= CurrentRoundStartedTime) then return end 
-                    table.remove(_PlayersInRound, table.find(_PlayersInRound, player))
+                    -- the callback is guarded by the round timestamp, so this removal targets the current match.
+                    local playerIndex = table.find(_PlayersInRound, player)
+                    if playerIndex then
+                        table.remove(_PlayersInRound, playerIndex)
+                    end
                     SpectatorXRays_Event:FireClient(player)
+                    -- reset this replicated flag before sending the player out of the match.
                     player:SetAttribute("Playing", false)
                     player:SetAttribute("Spectator", true)
                 end)
@@ -474,16 +505,20 @@ const function StartCheckingRoundStatus ()
             end
            
             
+        -- mode managers and random events are started once, at the beginning of progression.
         elseif (RoundState == Enumerations.RoundStatus.Progressing) then
             MatchData.RoundTimeLeft = RoundTime_Seconds
             CheckForAbsentPlayers()
             if (CheckRoundFinish()) then 
+                -- defer cleanup to the ending branch so all modes share one cleanup path.
                 RoundState = Enumerations.RoundStatus.Ending
                 continue
             elseif (RoundTime_Seconds == GamemodeRoundsTime[MatchData.Gamemode]) then 
+                -- reveal markers only once the round is active, not during map preparation.
                 PutPlayerMarkers:FireAllClients(true)
                 GamemodesManager:StartGamemodeManager(MatchData.Gamemode)
                 if (GamemodesEventsEnabled[MatchData.Gamemode]) then 
+                    -- the mode configuration decides whether a random event is compatible.
                     EventsManager:StartRandomEvent()
                 end 
             end	
@@ -491,12 +526,14 @@ const function StartCheckingRoundStatus ()
             RoundTime_Seconds -= 1
             UpdateRoundUI_Event:FireAllClients(`<font color="#{GamemodeColors[MatchData.Gamemode]:ToHex()}">{MatchData.Gamemode}</font>`, RoundTime_Seconds)
             
+        -- cleanup happens before deciding whether to chain another round or return to the lobby.
         elseif (RoundState == Enumerations.RoundStatus.Ending) then
             BotsManager:Clear()
             RoundStartedTime = tick()
             PutPlayerMarkers:FireAllClients(false)
             GamemodesManager:StopGamemodeManager()
             EventsManager:StopCurrentEvent()
+            -- disable gameplay-only behavior before players are returned to the lobby.
             RoundStarted.Value = false
             
             for i, player in Players:GetPlayers() do 
@@ -510,10 +547,11 @@ const function StartCheckingRoundStatus ()
             end
 
 
-            --GameOver_Event:FireAllClients(Winner)
 
-            --This little part here is just so mathes can last to 3 rounds if there arent enough players
-            --in the game 
+
+            -- bonus rounds keep a low-population server active, but the counter guarantees the chain is finite.
+            --this little part here is just so mathes can last to 3 rounds if there arent enough players
+            --in the game
             if (#Players:GetPlayers() < 15 and RoundsDone < 3) then 
                 math.randomseed((tick() + math.random(1, 1000)) - StartingTime)
                 MatchData.Gamemode = AvailableGamemodes[math.random(1, #AvailableGamemodes)]
@@ -529,6 +567,7 @@ const function StartCheckingRoundStatus ()
 
 
                 for i, player in _PlayersInRound do 
+                    -- reset this replicated flag before sending the player out of the match.
                     player:SetAttribute("Playing", false)
                     player:SetAttribute("Spectator", false)
 
@@ -570,12 +609,13 @@ const function StartCheckingRoundStatus ()
     end
 end 
 
+-- this handler covers respawns during map transitions so players do not appear at the lobby spawn mid-setup.
 const function CharacterAdded(Character: Model) 
     const Player: Player = Players:GetPlayerFromCharacter(Character)
 
     if (RoundState == Enumerations.RoundStatus.Preparation or RoundState == Enumerations.RoundStatus.Ending) then 
 
-        --Use task.wait to make sure the previous disjointed character pieces disappear before 
+        --use task.wait to make sure the previous disjointed character pieces disappear before
         const Spawn = GetRandomSpawnFromCurrentMap()
 
         TeleportPlayer:FireClient(Player, Spawn.Position)
@@ -590,9 +630,10 @@ const function CharacterAdded(Character: Model)
     end
 end
 
---------------------------MODULE
+--------------------------module
 const RoundManager = {}
 
+-- defer the loop so event connections are installed before the first state update can run.
 function RoundManager:Init()
     task.defer(StartCheckingRoundStatus)
     
@@ -602,13 +643,14 @@ function RoundManager:Init()
 
     end)
 
+-- remove the exact player reference so a disconnected user cannot remain in winner or alive checks.
     Players.PlayerRemoving:Connect(function(player: Player, a1: Enum.PlayerExitReason)
         const index = table.find(_PlayersInRound, player)
 
         if (index) then table.remove(_PlayersInRound, index) end
     end)
 
-    --In case code got executed after some players ahd already joined
+    --in case code got executed after some players ahd already joined
     for i, Player in Players:GetPlayers() do 
         Player.CharacterAppearanceLoaded:Connect(CharacterAdded)
     end 
@@ -616,9 +658,3 @@ function RoundManager:Init()
 end 
 
 return RoundManager
-
-
-
-
-
-
