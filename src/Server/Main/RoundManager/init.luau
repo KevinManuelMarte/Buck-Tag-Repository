@@ -179,6 +179,8 @@ const function GetRandomSpawnFromCurrentMap (): Part
 end
 
 -- teleport through the client event because the client-side teleport handler owns the movement transition.
+-- due to using chrono module, there are some times where we have to also change the player character
+--cframe from the server aswell
 const function TeleportAllPlayersToSpawn() 
     for i, player in Players:GetPlayers() do 
         if (not player.Character) then continue end 
@@ -186,7 +188,7 @@ const function TeleportAllPlayersToSpawn()
             HeadBombsManager:DeleteBomb(player)
         end 
 
-        -- reset this replicated flag before sending the player out of the match.
+        -- reset this attribute before sending the player out of the match.
         player:SetAttribute("Playing", false)
 
         TeleportPlayer:FireClient(player, LobbySpawn.Position + Vector3.new(math.random(0, 12), 8, math.random(0, 12)))
@@ -251,7 +253,6 @@ const function DeclareWinners(Winners: {Player}, WinType: "BombUsers" | "Runners
 
 end 
 
--- wait for the humanoid briefly because character parts may replicate in after the character model appears.
 const function GetAlivePlayers(): {Player}
     const AlivePlayers = {}
 
@@ -567,7 +568,7 @@ local function StartCheckingRoundStatus ()
 
 
                 for i, player in _PlayersInRound do 
-                    -- reset this replicated flag before sending the player out of the match.
+                    -- reset these attributes before sending the player out of the match.
                     player:SetAttribute("Playing", false)
                     player:SetAttribute("Spectator", false)
 
@@ -614,10 +615,10 @@ const function CharacterAdded(Character: Model)
     const Player: Player = Players:GetPlayerFromCharacter(Character)
 
     if (RoundState == Enumerations.RoundStatus.Preparation or RoundState == Enumerations.RoundStatus.Ending) then 
-
-        --use task.wait to make sure the previous disjointed character pieces disappear before
         const Spawn = GetRandomSpawnFromCurrentMap()
 
+        --Due to using Chrono module for better player-server sync, we have to do this 
+        --when spawning the character because the game bugs if it is not done this way.
         TeleportPlayer:FireClient(Player, Spawn.Position)
         Character:PivotTo(Spawn.CFrame)
 
@@ -633,7 +634,8 @@ end
 --------------------------module
 const RoundManager = {}
 
--- defer the loop so event connections are installed before the first state update can run.
+-- I just liked to defer the loop because it looks cleaner that way in my opinion,
+-- activat the loop first and then put all the player connecitons below
 function RoundManager:Init()
     task.defer(StartCheckingRoundStatus)
     
